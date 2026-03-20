@@ -1,0 +1,271 @@
+"""
+Wigner D-matrices D^(l)(R) for arbitrary degree l — pure PyTorch, no e3nn.
+
+Conventions:
+- Condon-Shortley phase convention
+- m-ordering: -l to +l (ascending)
+- Real spherical harmonic basis (not complex)
+
+Approach: Euler-angle decomposition via ZYZ convention.
+  D^(l)_{m'm}(alpha, beta, gamma) = exp(-i*m'*alpha) * d^(l)_{m'm}(beta) * exp(-i*m*gamma)
+then convert to real SH basis: D_real = U @ D_complex @ U^dagger.
+"""
+
+from __future__ import annotations
+
+import math
+from functools import lru_cache
+from typing import List
+
+import torch
+from torch import Tensor
+
+# ============================================================================
+# Euler angle extraction (high-precision for float64)
+# ============================================================================
+
+
+def _matrix_to_euler_precise(R: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Convert rotation matrices to ZYZ Euler angles with precision suitable
+    for Wigner D-matrix computation.
+
+    Uses a tighter clamp than utils.matrix_to_euler so that float64 rotations
+    near the identity (or near 180-degree flips) produce accurate angles.
+
+    Args:
+        R: Rotation matrices of shape (..., 3, 3)
+
+    Returns:
+        (alpha, beta, gamma) each of shape (...)
+    """
+    # Clamp R[2,2] to exactly [-1, 1] for acos safety
+    cos_beta = R[..., 2, 2].clamp(-1.0, 1.0)
+    beta = torch.acos(cos_beta)
+
+    safe_sb = torch.sin(beta).clamp(min=1e-10)
+
+    alpha = torch.atan2(R[..., 1, 2] / safe_sb, R[..., 0, 2] / safe_sb)
+    gamma = torch.atan2(R[..., 2, 1] / safe_sb, -R[..., 2, 0] / safe_sb)
+
+    # Gimbal lock: |cos(beta)| ~ 1 (beta ~ 0 or beta ~ pi)
+    gimbal = cos_beta.abs() > 1.0 - 1e-6
+    if gimbal.any():
+        # beta ~ 0: R ≈ Rz(alpha+gamma), so alpha+gamma = atan2(R10, R00)
+        # beta ~ pi: R ≈ Rz(alpha-gamma) @ diag(1,-1,-1)... alpha-gamma = atan2(-R10, -R00)
+        gimbal_zero = gimbal & (cos_beta > 0)  # beta ~ 0
+        gimbal_pi = gimbal & (cos_beta < 0)    # beta ~ pi
+
+        apg = torch.atan2(R[..., 1, 0], R[..., 0, 0])   # alpha + gamma
+        amg = torch.atan2(-R[..., 1, 0], -R[..., 0, 0])  # alpha - gamma
+
+        alpha = torch.where(gimbal_zero, apg, alpha)
+        alpha = torch.where(gimbal_pi, amg, alpha)
+        gamma = torch.where(gimbal, torch.zeros_like(gamma), gamma)
+
+    return alpha, beta, gamma
+
+
+# ============================================================================
+# Complex-to-real spherical harmonic basis
+# ============================================================================
+
+_BASIS_CACHE: dict[int, Tensor] = {}
+
+
+def _complex_to_real_basis(l: int) -> Tensor:
+    """Return the unitary matrix U of shape (2l+1, 2l+1) that transforms
+    from complex to real spherical harmonic basis.
+
+    Convention (matching e3nn / Condon-Shortley):
+      For m > 0: Y_l^m_real = (1/sqrt(2)) * ((-1)^m * Y_l^m + Y_l^{-m})
+      For m = 0: Y_l^0_real = Y_l^0
+      For m < 0: Y_l^m_real = (i/sqrt(2)) * ((-1)^{|m|+1} * Y_l^{|m|} + Y_l^{-|m|})
+
+    Rows are indexed by real-basis m_real = -l,...,+l.
+    Columns are indexed by complex-basis m_complex = -l,...,+l.
+    """
+    if l in _BASIS_CACHE:
+        return _BASIS_CACHE[l]
+
+    dim = 2 * l + 1
+    U = torch.zeros(dim, dim, dtype=torch.complex128)
+
+    for m_real in range(-l, l + 1):
+        row = m_real + l  # index into the matrix
+
+        if m_real > 0:
+            m = m_real
+            # col for +m and -m in complex basis
+            col_pos = m + l   # column for Y_l^{+m}
+            col_neg = -m + l  # column for Y_l^{-m}
+            sign = (-1) ** m
+            U[row, col_pos] = sign / math.sqrt(2)
+            U[row, col_neg] = 1.0 / math.sqrt(2)
+
+        elif m_real == 0:
+            U[row, l] = 1.0  # column for m=0
+
+        else:  # m_real < 0
+            m = abs(m_real)
+            col_pos = m + l   # column for Y_l^{+|m|}
+            col_neg = -m + l  # column for Y_l^{-|m|}
+            sign = (-1) ** (m + 1)
+            U[row, col_pos] = sign * 1j / math.sqrt(2)
+            U[row, col_neg] = 1j / math.sqrt(2)
+
+    _BASIS_CACHE[l] = U
+    return U
+
+
+# ============================================================================
+# Wigner small-d matrix (complex basis)
+# ============================================================================
+
+
+@lru_cache(maxsize=64)
+def _factorial_table(n: int) -> List[float]:
+    """Precompute factorials 0! through n!."""
+    table = [1.0] * (n + 1)
+    for i in range(1, n + 1):
+        table[i] = table[i - 1] * i
+    return table
+
+
+def small_d_matrix(l: int, beta: Tensor) -> Tensor:
+    """Compute the Wigner small-d matrix d^(l)(beta) in the COMPLEX basis.
+
+    Uses the explicit sum formula:
+      d^(l)_{m'm}(beta) = sum_s [(-1)^s * sqrt(fact(l+m')*fact(l-m')*fact(l+m)*fact(l-m))
+                           / (fact(l+m'-s)*fact(l-m-s)*fact(s)*fact(s-m'+m))
+                           * cos(beta/2)^(2l+m'-m-2s) * sin(beta/2)^(2s-m'+m)]
+
+    Args:
+        l: Non-negative integer degree.
+        beta: Tensor of shape (...) — the polar Euler angle.
+
+    Returns:
+        Complex tensor of shape (..., 2l+1, 2l+1).
+    """
+    if l == 0:
+        return torch.ones(*beta.shape, 1, 1, dtype=torch.complex128, device=beta.device)
+
+    dim = 2 * l + 1
+    fact = _factorial_table(2 * l)
+
+    # Precompute cos(beta/2) and sin(beta/2)
+    half_beta = beta / 2.0
+    cb = torch.cos(half_beta)  # (...)
+    sb = torch.sin(half_beta)  # (...)
+
+    # Build the matrix entry-by-entry using the explicit formula.
+    # Precompute all needed powers of cb and sb to avoid repeated pow calls.
+    max_power = 2 * l
+    # cb_pows[k] = cb^k, sb_pows[k] = sb^k for k = 0..2l
+    cb_pows = [torch.ones_like(beta)]
+    sb_pows = [torch.ones_like(beta)]
+    for k in range(1, max_power + 1):
+        cb_pows.append(cb_pows[-1] * cb)
+        sb_pows.append(sb_pows[-1] * sb)
+
+    d_entries = []
+    for mp in range(-l, l + 1):
+        row = []
+        for m in range(-l, l + 1):
+            # Sum over valid s values where all factorials are non-negative:
+            #   l+mp-s >= 0, l-m-s >= 0, s >= 0, s-mp+m >= 0
+            s_min = max(0, mp - m)
+            s_max = min(l + mp, l - m)
+
+            prefactor_common = math.sqrt(
+                fact[l + mp] * fact[l - mp] * fact[l + m] * fact[l - m]
+            )
+
+            val = torch.zeros_like(beta)
+            for s in range(s_min, s_max + 1):
+                denom = fact[l + mp - s] * fact[l - m - s] * fact[s] * fact[s - mp + m]
+                coeff = ((-1) ** s) * prefactor_common / denom
+
+                p_cb = 2 * l + mp - m - 2 * s
+                p_sb = 2 * s - mp + m
+
+                val = val + coeff * cb_pows[p_cb] * sb_pows[p_sb]
+
+            row.append(val)
+        d_entries.append(row)
+
+    # Stack into (..., dim, dim) tensor
+    d = torch.stack([torch.stack(row, dim=-1) for row in d_entries], dim=-2)
+    return d.to(dtype=torch.complex128)
+
+
+# ============================================================================
+# Wigner D-matrix (real spherical harmonic basis)
+# ============================================================================
+
+
+def wigner_d_matrix(l: int, R: Tensor) -> Tensor:
+    """Compute D^(l)(R) in the REAL spherical harmonic basis.
+
+    Steps:
+      1. Decompose R into ZYZ Euler angles (alpha, beta, gamma).
+      2. Build the complex D-matrix via phase factors and small-d.
+      3. Convert to real basis: D_real = U @ D_complex @ U^dagger.
+
+    Args:
+        l: Non-negative integer degree.
+        R: Rotation matrices of shape (..., 3, 3).
+
+    Returns:
+        Real tensor of shape (..., 2l+1, 2l+1).
+    """
+    if l == 0:
+        return torch.ones(*R.shape[:-2], 1, 1, dtype=R.dtype, device=R.device)
+
+    # 1. Extract Euler angles (use high-precision version for float64 accuracy)
+    alpha, beta, gamma = _matrix_to_euler_precise(R)
+
+    # 2. Compute small-d matrix in complex basis
+    d = small_d_matrix(l, beta.to(dtype=torch.float64))  # (..., dim, dim) complex128
+
+    # 3. Build full complex D-matrix:
+    #    D_{m'm}  = exp(-i*m'*alpha) * d_{m'm}(beta) * exp(-i*m*gamma)
+    dim = 2 * l + 1
+    m_values = torch.arange(-l, l + 1, dtype=torch.float64, device=R.device)  # (dim,)
+
+    alpha_64 = alpha.to(dtype=torch.float64)
+    gamma_64 = gamma.to(dtype=torch.float64)
+
+    # Phase factors: exp(-i * m' * alpha) for rows, exp(-i * m * gamma) for columns
+    # Shape of phase_alpha: (..., dim, 1), phase_gamma: (..., 1, dim)
+    phase_alpha = torch.exp(-1j * m_values.unsqueeze(0) * alpha_64.unsqueeze(-1))
+    phase_alpha = phase_alpha.unsqueeze(-1)  # (..., dim, 1)
+
+    phase_gamma = torch.exp(-1j * m_values.unsqueeze(0) * gamma_64.unsqueeze(-1))
+    phase_gamma = phase_gamma.unsqueeze(-2)  # (..., 1, dim)
+
+    D_complex = phase_alpha * d * phase_gamma  # (..., dim, dim)
+
+    # 4. Convert to real basis
+    U = _complex_to_real_basis(l).to(device=R.device)  # (dim, dim), complex128
+    U_dag = U.conj().T
+
+    D_real = U @ D_complex @ U_dag  # (..., dim, dim)
+
+    # The result should be purely real (imaginary part is numerical noise)
+    D_real = D_real.real.to(dtype=R.dtype)
+
+    return D_real
+
+
+def wigner_d_matrices(l_max: int, R: Tensor) -> List[Tensor]:
+    """Compute all D^(l) for l = 0, ..., l_max.
+
+    Args:
+        l_max: Maximum degree.
+        R: Rotation matrices of shape (..., 3, 3).
+
+    Returns:
+        List of real tensors [D^(0), D^(1), ..., D^(l_max)],
+        where D^(l) has shape (..., 2l+1, 2l+1).
+    """
+    return [wigner_d_matrix(l, R) for l in range(l_max + 1)]
