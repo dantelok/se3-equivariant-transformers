@@ -76,10 +76,12 @@ def _complex_to_real_basis(l: int) -> Tensor:
     """Return the unitary matrix U of shape (2l+1, 2l+1) that transforms
     from complex to real spherical harmonic basis.
 
-    Convention (matching e3nn / Condon-Shortley):
-      For m > 0: Y_l^m_real = (1/sqrt(2)) * ((-1)^m * Y_l^m + Y_l^{-m})
-      For m = 0: Y_l^0_real = Y_l^0
-      For m < 0: Y_l^m_real = (i/sqrt(2)) * ((-1)^{|m|+1} * Y_l^{|m|} + Y_l^{-|m|})
+    This is the conjugate transpose of the real-to-complex change of basis Q:
+        U = Q†
+
+    The real-to-complex matrix Q follows the e3nn convention, which includes
+    a global phase factor (-1j)^l that ensures Clebsch-Gordan coefficients
+    are real in the real basis.
 
     Rows are indexed by real-basis m_real = -l,...,+l.
     Columns are indexed by complex-basis m_complex = -l,...,+l.
@@ -88,30 +90,22 @@ def _complex_to_real_basis(l: int) -> Tensor:
         return _BASIS_CACHE[l]
 
     dim = 2 * l + 1
-    U = torch.zeros(dim, dim, dtype=torch.complex128)
 
-    for m_real in range(-l, l + 1):
-        row = m_real + l  # index into the matrix
+    # Build Q (real -> complex), following e3nn convention
+    Q = torch.zeros(dim, dim, dtype=torch.complex128)
+    for m in range(-l, 0):
+        Q[l + m, l + abs(m)] = 1.0 / math.sqrt(2)
+        Q[l + m, l - abs(m)] = -1j / math.sqrt(2)
+    Q[l, l] = 1.0
+    for m in range(1, l + 1):
+        Q[l + m, l + abs(m)] = (-1) ** m / math.sqrt(2)
+        Q[l + m, l - abs(m)] = 1j * (-1) ** m / math.sqrt(2)
 
-        if m_real > 0:
-            m = m_real
-            # col for +m and -m in complex basis
-            col_pos = m + l   # column for Y_l^{+m}
-            col_neg = -m + l  # column for Y_l^{-m}
-            sign = (-1) ** m
-            U[row, col_pos] = sign / math.sqrt(2)
-            U[row, col_neg] = 1.0 / math.sqrt(2)
+    # Critical: global phase factor that makes CG coefficients real
+    Q = (-1j) ** l * Q
 
-        elif m_real == 0:
-            U[row, l] = 1.0  # column for m=0
-
-        else:  # m_real < 0
-            m = abs(m_real)
-            col_pos = m + l   # column for Y_l^{+|m|}
-            col_neg = -m + l  # column for Y_l^{-|m|}
-            sign = (-1) ** (m + 1)
-            U[row, col_pos] = sign * 1j / math.sqrt(2)
-            U[row, col_neg] = 1j / math.sqrt(2)
+    # U = Q† (complex -> real)
+    U = Q.conj().T
 
     _BASIS_CACHE[l] = U
     return U
@@ -206,10 +200,11 @@ def small_d_matrix(l: int, beta: Tensor) -> Tensor:
 def wigner_d_matrix(l: int, R: Tensor) -> Tensor:
     """Compute D^(l)(R) in the REAL spherical harmonic basis.
 
-    Steps:
-      1. Decompose R into ZYZ Euler angles (alpha, beta, gamma).
-      2. Build the complex D-matrix via phase factors and small-d.
-      3. Convert to real basis: D_real = U @ D_complex @ U^dagger.
+    D is a **homomorphism**: D(R1) @ D(R2) = D(R1 @ R2).
+    D is **orthogonal**: D(R)^T @ D(R) = I.
+
+    Feature rotation convention: steerable features transform as f -> D(R) @ f.
+    CG equivariance: TP(D(R)f1, D(R)f2) = D(R) TP(f1, f2).
 
     Args:
         l: Non-negative integer degree.
@@ -221,39 +216,32 @@ def wigner_d_matrix(l: int, R: Tensor) -> Tensor:
     if l == 0:
         return torch.ones(*R.shape[:-2], 1, 1, dtype=R.dtype, device=R.device)
 
-    # 1. Extract Euler angles (use high-precision version for float64 accuracy)
+    # 1. Extract Euler angles
     alpha, beta, gamma = _matrix_to_euler_precise(R)
 
     # 2. Compute small-d matrix in complex basis
-    d = small_d_matrix(l, beta.to(dtype=torch.float64))  # (..., dim, dim) complex128
+    d = small_d_matrix(l, beta.to(dtype=torch.float64))
 
-    # 3. Build full complex D-matrix:
-    #    D_{m'm}  = exp(-i*m'*alpha) * d_{m'm}(beta) * exp(-i*m*gamma)
+    # 3. Build full complex D-matrix
     dim = 2 * l + 1
-    m_values = torch.arange(-l, l + 1, dtype=torch.float64, device=R.device)  # (dim,)
+    m_values = torch.arange(-l, l + 1, dtype=torch.float64, device=R.device)
 
     alpha_64 = alpha.to(dtype=torch.float64)
     gamma_64 = gamma.to(dtype=torch.float64)
 
-    # Phase factors: exp(-i * m' * alpha) for rows, exp(-i * m * gamma) for columns
-    # Shape of phase_alpha: (..., dim, 1), phase_gamma: (..., 1, dim)
     phase_alpha = torch.exp(-1j * m_values.unsqueeze(0) * alpha_64.unsqueeze(-1))
-    phase_alpha = phase_alpha.unsqueeze(-1)  # (..., dim, 1)
+    phase_alpha = phase_alpha.unsqueeze(-1)
 
     phase_gamma = torch.exp(-1j * m_values.unsqueeze(0) * gamma_64.unsqueeze(-1))
-    phase_gamma = phase_gamma.unsqueeze(-2)  # (..., 1, dim)
+    phase_gamma = phase_gamma.unsqueeze(-2)
 
-    D_complex = phase_alpha * d * phase_gamma  # (..., dim, dim)
+    D_complex = phase_alpha * d * phase_gamma
 
     # 4. Convert to real basis
-    U = _complex_to_real_basis(l).to(device=R.device)  # (dim, dim), complex128
-    U_dag = U.conj().T
+    U = _complex_to_real_basis(l).to(device=R.device)
+    D_real = U @ D_complex @ U.conj().T
 
-    D_real = U @ D_complex @ U_dag  # (..., dim, dim)
-
-    # The result should be purely real (imaginary part is numerical noise)
     D_real = D_real.real.to(dtype=R.dtype)
-
     return D_real
 
 
@@ -269,3 +257,36 @@ def wigner_d_matrices(l_max: int, R: Tensor) -> List[Tensor]:
         where D^(l) has shape (..., 2l+1, 2l+1).
     """
     return [wigner_d_matrix(l, R) for l in range(l_max + 1)]
+
+
+# ============================================================================
+# nn.Module wrapper
+# ============================================================================
+
+
+class WignerD(torch.nn.Module):
+    """nn.Module wrapper for Wigner D-matrix computation.
+
+    No learnable parameters. Stores ``l_max`` as a fixed attribute.
+
+    Args:
+        l_max: Maximum degree l (non-negative integer).
+    """
+
+    def __init__(self, l_max: int):
+        super().__init__()
+        self.l_max = l_max
+
+    def forward(self, R: Tensor) -> List[Tensor]:
+        """Compute all D^(l) for l = 0, ..., l_max.
+
+        Args:
+            R: Rotation matrices of shape (..., 3, 3).
+
+        Returns:
+            List of real tensors [D^(0), D^(1), ..., D^(l_max)].
+        """
+        return wigner_d_matrices(self.l_max, R)
+
+    def extra_repr(self) -> str:
+        return f"l_max={self.l_max}"

@@ -67,7 +67,8 @@ def apply_wigner_d():
             # feat: (batch, n_l, 2l+1)
             # D_mats[l]: (batch, 2l+1, 2l+1)
             D = D_mats[l]  # (batch, 2l+1, 2l+1)
-            # Apply: rotated_feat[b, n, m'] = sum_m D[b, m', m] * feat[b, n, m]
+            # D is a homomorphism. To rotate features (equivariant action), use D directly.
+            # Note: Y(R^{-1}n) = D(R)^T Y(n), but feature rotation is D(R) @ feature.
             rotated[l] = torch.einsum("bij,bnj->bni", D, feat)
 
         return irreps.pack_features(rotated)

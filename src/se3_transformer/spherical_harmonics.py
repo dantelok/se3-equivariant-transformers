@@ -1,5 +1,8 @@
 """Real spherical harmonics Y_l^m for arbitrary degree l, pure PyTorch.
 
+Provides both a functional API (``spherical_harmonics``) and an ``nn.Module``
+wrapper (``SphericalHarmonics``) with no learnable parameters.
+
 Conventions:
 - Condon-Shortley phase: associated Legendre polynomials include the (-1)^m factor
 - m-ordering: m runs from -l to +l (ascending): m = -l, -l+1, ..., 0, ..., l-1, l
@@ -20,6 +23,8 @@ All operations are differentiable through PyTorch autograd.
 from __future__ import annotations
 
 import math
+
+import torch.nn as nn
 from typing import Dict, Tuple
 
 import torch
@@ -152,3 +157,36 @@ def spherical_harmonics(l_max: int, directions: Tensor) -> Tensor:
             idx += 1
 
     return Y
+
+
+# ============================================================================
+# nn.Module wrapper
+# ============================================================================
+
+
+class SphericalHarmonics(nn.Module):
+    """nn.Module wrapper for real spherical harmonic evaluation.
+
+    No learnable parameters. Stores ``l_max`` as a fixed attribute.
+
+    Args:
+        l_max: Maximum degree l (non-negative integer).
+    """
+
+    def __init__(self, l_max: int):
+        super().__init__()
+        self.l_max = l_max
+
+    def forward(self, directions: Tensor) -> Tensor:
+        """Evaluate real spherical harmonics at given unit directions.
+
+        Args:
+            directions: Unit vectors of shape (batch, 3).
+
+        Returns:
+            Tensor of shape (batch, (l_max+1)^2).
+        """
+        return spherical_harmonics(self.l_max, directions)
+
+    def extra_repr(self) -> str:
+        return f"l_max={self.l_max}"
